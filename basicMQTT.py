@@ -2,6 +2,7 @@
 
 import logging
 import json
+import os
 from urllib.request import urlopen
 from urllib.parse import quote
 
@@ -43,11 +44,19 @@ class pahoMQTT(basicMQTT):
       settingInfo = self.readAPISetting(setting)
       self.MQTTSettings[setting] = settingInfo['value'] if 'value' in settingInfo else ''
 
+    # FPP 10.4+ leaves the value out of /api/settings for password-type settings (write-only over the API),
+    # so read it from FPP's settings file. Only needed when a username is set; the API value is used if present
+    if self.MQTTSettings.get('MQTTUsername', '') != '' and self.MQTTSettings.get('MQTTPassword', '') == '':
+      self.MQTTSettings['MQTTPassword'] = self.readSettingsFile('MQTTPassword')
+      if self.MQTTSettings['MQTTPassword'] == '':
+        logging.warning('MQTT Username is set but no MQTT Password was found. Check FPP Settings -> MQTT -> Password value')
+
     if self.MQTTSettings['MQTTPort'] == '':
       logging.warning('MQTT Port value is missing, using default of 1883')
       self.MQTTSettings['MQTTPort'] = '1883'
 
-    logging.debug('MQTT Settings %s', self.MQTTSettings)
+    # Never write the password to the log - it ends up in the "Download log and config zip" users attach to issues
+    logging.debug('MQTT Settings %s', {**self.MQTTSettings, 'MQTTPassword': '********' if self.MQTTSettings['MQTTPassword'] else ''})
 
     self.topicBase = f'falcon/player/{self.MQTTSettings["HostName"]}/plugin/Dynamic_RDS'
     if self.MQTTSettings["MQTTPrefix"] != '':
@@ -86,6 +95,25 @@ class pahoMQTT(basicMQTT):
 
   def on_publish(self):
     pass
+
+  def readSettingsFile(self, settingName):
+    # Parses FPP's settings file the way FPP does (custom_parse_ini_file in www/common.php): split on the first '=',
+    # trim, then strip one pair of outer double quotes. FPP writes values raw inside the quotes with no escaping,
+    # so the value is not unescaped here - a password containing a backslash or quote must come through unchanged.
+    # A later duplicate key wins, as it does when FPP loads the file
+    value = ''
+    settingsFile = os.path.join(os.getenv('MEDIADIR', '/home/fpp/media'), 'settings')
+    try:
+      with open(settingsFile, 'r', encoding='utf-8') as f:
+        for line in f:
+          key, sep, rawValue = line.strip().partition('=')
+          if sep and key.strip() == settingName:
+            value = rawValue.strip()
+            if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+              value = value[1:-1]
+    except Exception:
+      logging.exception('readSettingsFile %s', settingName)
+    return value
 
   def readAPISetting(self, settingName):
     try:
